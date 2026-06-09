@@ -1,26 +1,32 @@
 /*
- * worldgen_cpu.c - Sequential CPU implementation of Minecraft terrain generation.
+ * worldgen_cpu.c - Implementación secuencial de generación de terreno de Minecraft en CPU.
  *
- * Translates the core pipeline from:
- *   NoiseBasedChunkGenerator.doFill() → density grid → trilinear interpolation → block states
+ * Traduce el pipeline principal desde:
+ *   NoiseBasedChunkGenerator.doFill() → grilla de densidad → interpolación trilineal → estados de bloque
  *
- * This serves as the baseline for performance comparison with CUDA versions.
+ * Esto sirve como base para la comparación de rendimiento con las versiones de CUDA.
  */
 
 #include "../common/noise.h"
 #include "../common/chunk.h"
 
-/*
- * Phase 1: Compute density grid for a chunk.
- *
- * Samples BlendedNoise at each cell corner (5×49×5 grid).
- * This matches NoiseBasedChunkGenerator.doFill() which iterates over
- * cell columns and evaluates noise at cell boundaries.
- *
- * Each density point maps to world coordinates:
- *   world_x = chunk_min_x + dx * cellWidth   (dx ∈ [0..4])
- *   world_y = minY + dy * cellHeight          (dy ∈ [0..48])
- *   world_z = chunk_min_z + dz * cellWidth    (dz ∈ [0..4])
+/**
+ * @brief Fase 1: Computa la grilla de densidades para un chunk.
+ * 
+ * Evalúa la función de ruido (BlendedNoise) en cada vértice de la grilla de celdas 
+ * que componen el chunk. Añade un gradiente de altura a la densidad calculada
+ * para hacer que el terreno tienda a ser sólido abajo y vacío (aire) arriba.
+ * 
+ * Flujo de ejecución:
+ * 1. Determina las coordenadas base del chunk en el mundo.
+ * 2. Itera sobre una cuadrícula de (celdas_x + 1) * (celdas_y + 1) * (celdas_z + 1) puntos.
+ * 3. En cada punto, evalúa `blended_noise_compute`.
+ * 4. Suma un sesgo de altura al valor devuelto y lo almacena en `DensityGrid`.
+ * 
+ * @param noise Puntero a la estructura de datos BlendedNoise inicializada.
+ * @param chunk_pos Posición X,Z del chunk.
+ * @param cfg Configuración del terreno (límites, niveles del mar, tamaños de celda).
+ * @param grid Estructura DensityGrid de salida donde se almacenan las densidades resultantes.
  */
 void cpu_compute_density(const BlendedNoiseData *noise,
                          ChunkPos chunk_pos,
@@ -41,24 +47,33 @@ void cpu_compute_density(const BlendedNoiseData *noise,
                 int world_z = base_z + dz * cfg->cell_width;
 
                 double density = blended_noise_compute(noise, world_x, world_y, world_z);
+                /* Añade el gradiente de altura a la densidad para que sea sólido abajo y aire arriba */
+                density += (64.0 - world_y) / 64.0;
                 density_set(grid, dx, dy, dz, density);
             }
         }
     }
 }
 
-/*
- * Phase 2: Interpolate density and fill blocks.
- *
- * For each block in the chunk, find its enclosing density cell,
- * compute trilinear interpolation weights, interpolate the density
- * from 8 cell corners, and assign block type:
- *   density > 0 → STONE
- *   density ≤ 0 && world_y < sea_level → WATER
- *   otherwise → AIR
- *
- * This mirrors the inner loops of NoiseBasedChunkGenerator.doFill()
- * (lines 334-393 in the decompiled source).
+/**
+ * @brief Fase 2: Interpola densidad y asigna tipos de bloques a todo el chunk.
+ * 
+ * Para cada bloque tridimensional (x, y, z) en el chunk, calcula a qué celda 
+ * de densidad corresponde y realiza una interpolación trilineal utilizando 
+ * los 8 vértices (corners) de la celda de densidad previamente calculada.
+ * 
+ * Flujo de ejecución:
+ * 1. Itera por cada bloque dentro de las dimensiones del chunk (16x384x16).
+ * 2. Identifica el índice base en la celda de densidad 3D y su posición relativa (tx, ty, tz).
+ * 3. Obtiene las 8 densidades correspondientes a las esquinas de esa celda.
+ * 4. Calcula la densidad trilineal interpolada (`lerp3`).
+ * 5. Si la densidad > 0, es `BLOCK_STONE`. 
+ *    Si <= 0 pero está bajo el nivel del mar, es `BLOCK_WATER`. 
+ *    En otro caso, `BLOCK_AIR`.
+ * 
+ * @param grid Grilla de densidades de entrada computada en Fase 1.
+ * @param cfg Configuración de terreno para conocer umbrales como el nivel del mar.
+ * @param blocks Estructura de salida donde se guardará el array plano de IDs de bloques.
  */
 void cpu_interpolate_and_fill(const DensityGrid *grid,
                               const TerrainConfig *cfg,
@@ -67,26 +82,26 @@ void cpu_interpolate_and_fill(const DensityGrid *grid,
     int cells_y = cfg->height / cfg->cell_height;
     int cells_z = CHUNK_XZ / cfg->cell_width;
 
-    /* Iterate over every block in the chunk */
+    /* Itera sobre todos los bloques en el chunk */
     for (int bx = 0; bx < CHUNK_XZ; bx++) {
-        /* Determine cell column in X */
+        /* Determina la columna de la celda en X */
         int cx = bx / cfg->cell_width;
         double tx = (double)(bx % cfg->cell_width) / (double)cfg->cell_width;
-        if (cx >= cells_x) cx = cells_x - 1; /* clamp */
+        if (cx >= cells_x) cx = cells_x - 1; /* limitar */
 
         for (int bz = 0; bz < CHUNK_XZ; bz++) {
-            /* Determine cell column in Z */
+            /* Determina la columna de la celda en Z */
             int cz = bz / cfg->cell_width;
             double tz = (double)(bz % cfg->cell_width) / (double)cfg->cell_width;
             if (cz >= cells_z) cz = cells_z - 1;
 
             for (int by = 0; by < cfg->height; by++) {
-                /* Determine cell in Y */
+                /* Determina la celda en Y */
                 int cy = by / cfg->cell_height;
                 double ty = (double)(by % cfg->cell_height) / (double)cfg->cell_height;
                 if (cy >= cells_y) cy = cells_y - 1;
 
-                /* Get 8 corners of the density cell */
+                /* Obtiene las 8 esquinas de la celda de densidad */
                 double d000 = density_get(grid, cx,     cy,     cz);
                 double d100 = density_get(grid, cx + 1, cy,     cz);
                 double d010 = density_get(grid, cx,     cy + 1, cz);
@@ -96,12 +111,12 @@ void cpu_interpolate_and_fill(const DensityGrid *grid,
                 double d011 = density_get(grid, cx,     cy + 1, cz + 1);
                 double d111 = density_get(grid, cx + 1, cy + 1, cz + 1);
 
-                /* Trilinear interpolation */
+                /* Interpolación trilineal */
                 double density = lerp3(tx, ty, tz,
                                        d000, d100, d010, d110,
                                        d001, d101, d011, d111);
 
-                /* Determine block type */
+                /* Determina el tipo de bloque */
                 int world_y = cfg->min_y + by;
                 BlockType block;
                 if (density > 0.0) {
@@ -118,24 +133,50 @@ void cpu_interpolate_and_fill(const DensityGrid *grid,
     }
 }
 
-/*
- * Full CPU chunk generation pipeline.
- * Returns total time in milliseconds (excluding initialization).
+/**
+ * @brief Genera un chunk completo en CPU (Pipeline completo).
+ * 
+ * Función de alto nivel que encapsula las dos fases necesarias para
+ * la generación del terreno base de un chunk: cálculo de densidades y
+ * posterior rellenado interpolado.
+ * 
+ * @param noise Puntero a la configuración de ruido.
+ * @param chunk_pos Posición X,Z del chunk a procesar.
+ * @param cfg Configuración de las dimensiones del terreno.
+ * @param grid Puntero temporal de DensityGrid donde se escribirán los puntos de densidad.
+ * @param blocks Puntero de salida ChunkBlocks final resultante.
  */
 void cpu_generate_chunk(const BlendedNoiseData *noise,
                         ChunkPos chunk_pos,
                         const TerrainConfig *cfg,
                         DensityGrid *grid,
                         ChunkBlocks *blocks) {
-    /* Phase 1: Compute density at cell corners */
+    /* Fase 1: Calcula la densidad en las esquinas de las celdas */
     cpu_compute_density(noise, chunk_pos, cfg, grid);
 
-    /* Phase 2: Interpolate and fill blocks */
+    /* Fase 2: Interpola y rellena los bloques */
     cpu_interpolate_and_fill(grid, cfg, blocks);
 }
 
-/*
- * Generate a grid of chunks (for benchmarking larger areas).
+/**
+ * @brief Genera una cuadrícula de chunks de forma secuencial.
+ * 
+ * Utilizada principalmente en los benchmarks. Itera sobre un área 2D
+ * de chunks, invocando a `cpu_generate_chunk` para cada uno.
+ * 
+ * Flujo de ejecución:
+ * 1. Bucles anidados iterando `grid_x` por `grid_z`.
+ * 2. Calcula la posición real del chunk `(start_x + cx, start_z + cz)`.
+ * 3. Ejecuta la generación y la guarda en el arreglo respectivo dentro de `grids` y `chunk_blocks`.
+ * 
+ * @param noise Configuración del ruido base.
+ * @param cfg Configuración de las dimensiones del terreno.
+ * @param grid_x Cantidad de chunks en el eje X.
+ * @param grid_z Cantidad de chunks en el eje Z.
+ * @param start_chunk_x Offset X inicial en coordenadas de chunk.
+ * @param start_chunk_z Offset Z inicial en coordenadas de chunk.
+ * @param grids Arreglo de salida `DensityGrid` asignado para todos los chunks.
+ * @param chunk_blocks Arreglo de salida `ChunkBlocks` asignado para todos los chunks.
  */
 void cpu_generate_chunk_grid(const BlendedNoiseData *noise,
                              const TerrainConfig *cfg,

@@ -1,17 +1,17 @@
 /*
- * main.c - Entry point for Minecraft WorldGen CUDA benchmark
+ * main.c - Punto de entrada para el benchmark de Minecraft WorldGen en CUDA
  *
- * Usage:
- *   ./worldgen [options]
+ * Uso:
+ *   ./worldgen [opciones]
  *
- * Options:
- *   --seed <N>          World seed (default: 12345)
- *   --chunks <NxM>      Grid of chunks to generate (default: 1x1)
- *   --version <name>    Version to run: cpu, v1, v2, v3, all (default: all)
- *   --runs <N>          Number of benchmark runs (default: 5)
- *   --verify            Verify CUDA output matches CPU
- *   --output <dir>      Output directory (default: output)
- *   --benchmark         Run full benchmark suite
+ * Opciones:
+ *   --seed <N>          Semilla del mundo (por defecto: 12345)
+ *   --chunks <NxM>      Grilla de chunks a generar (por defecto: 1x1)
+ *   --version <name>    Versión a ejecutar: cpu, v1, v2, v3, all (por defecto: all)
+ *   --runs <N>          Número de ejecuciones del benchmark (por defecto: 5)
+ *   --verify            Verificar que la salida de CUDA coincide con la CPU
+ *   --output <dir>      Directorio de salida (por defecto: output)
+ *   --benchmark         Ejecutar la suite completa de benchmark
  */
 
 #include <stdio.h>
@@ -24,10 +24,10 @@
 #include "common/chunk.h"
 #include "common/timer.h"
 
-/* Include CPU implementation */
+/* Incluir implementación de CPU */
 #include "cpu/worldgen_cpu.c"
 
-/* Forward declarations for CUDA functions (linked from .cu files) */
+/* Declaraciones anticipadas para funciones CUDA (enlazadas desde archivos .cu) */
 #ifdef USE_CUDA
 
 /* V1 */
@@ -76,12 +76,28 @@ extern void cuda_v3_free(CUDAV3State *state);
 #endif /* USE_CUDA */
 
 /* ================================================================
- * Heightmap to PPM image export (no external dependencies)
+ * Exportación de Heightmap a imagen PPM (sin dependencias externas)
  * ================================================================ */
 
-/*
- * Export heightmap as PPM image file.
- * Color mapping: low Y → blue (water), mid Y → green, high Y → white (snow)
+/**
+ * @brief Exporta el Heightmap calculado a un archivo de imagen .ppm.
+ * 
+ * Itera sobre la red de chunks y asigna un color a cada pixel dependiendo
+ * de la elevación (Y) del bloque más alto no vacío.
+ * 
+ * Flujo de ejecución:
+ * 1. Calcula la dimensión de la imagen completa en pixeles (`grid_x * 16` x `grid_z * 16`).
+ * 2. Abre (o crea) el archivo binario PPM con la cabecera correspondiente.
+ * 3. Itera sobre cada coordenada del mundo y obtiene la altura guardada en `Heightmap`.
+ * 4. Normaliza la altura al rango [0, 1].
+ * 5. Escoge la gradiente RGB según si está bajo el agua (azul), nivel del mar (arena/verde claro), 
+ *    montañas bajas (verde oscuro), montañas altas (gris) o nevados (blanco).
+ * 6. Escribe el triplete RGB al archivo.
+ * 
+ * @param filename Ruta destino para el archivo .ppm.
+ * @param hmaps Arreglo con los Heightmaps generados de los chunks.
+ * @param grid_x Cantidad de chunks horizontales en la grilla.
+ * @param grid_z Cantidad de chunks verticales en la grilla.
  */
 void export_heightmap_ppm(const char *filename, const Heightmap *hmaps,
                           int grid_x, int grid_z) {
@@ -103,39 +119,39 @@ void export_heightmap_ppm(const char *filename, const Heightmap *hmaps,
             int idx = cx * grid_z + cz;
             int h = heightmap_get(&hmaps[idx], lx, lz);
 
-            /* Normalize height to [0, 255] range */
-            /* Overworld: -64 to 320 → 0 to 384 */
+            /* Normalizar altura al rango [0, 255] */
+            /* Overworld: -64 a 320 → 0 a 384 */
             double norm = (double)(h - OVERWORLD_MIN_Y) / (double)OVERWORLD_HEIGHT;
             if (norm < 0.0) norm = 0.0;
             if (norm > 1.0) norm = 1.0;
 
             uint8_t r, g, b;
             if (h < 63) {
-                /* Below sea level: blue gradient */
+                /* Bajo el nivel del mar: gradiente azul */
                 double water_t = norm / (63.0 - OVERWORLD_MIN_Y) * OVERWORLD_HEIGHT;
                 r = (uint8_t)(20 * water_t);
                 g = (uint8_t)(40 * water_t);
                 b = (uint8_t)(100 + 155 * water_t);
             } else if (h < 80) {
-                /* Beach/plains: sandy → green */
+                /* Playa/llanuras: arenoso → verde */
                 double t = (double)(h - 63) / 17.0;
                 r = (uint8_t)(194 - 130 * t);
                 g = (uint8_t)(178 - 40 * t);
                 b = (uint8_t)(128 - 90 * t);
             } else if (h < 130) {
-                /* Hills: green gradient */
+                /* Colinas: gradiente verde */
                 double t = (double)(h - 80) / 50.0;
                 r = (uint8_t)(64 + 30 * t);
                 g = (uint8_t)(138 - 50 * t);
                 b = (uint8_t)(38 + 20 * t);
             } else if (h < 200) {
-                /* Mountains: gray → white */
+                /* Montañas: gris → blanco */
                 double t = (double)(h - 130) / 70.0;
                 r = (uint8_t)(128 + 127 * t);
                 g = (uint8_t)(128 + 127 * t);
                 b = (uint8_t)(128 + 127 * t);
             } else {
-                /* Snow caps */
+                /* Cimas nevadas */
                 r = 255; g = 255; b = 255;
             }
 
@@ -148,9 +164,26 @@ void export_heightmap_ppm(const char *filename, const Heightmap *hmaps,
 }
 
 /* ================================================================
- * Verification: compare CPU and GPU outputs
+ * Verificación: comparar salidas de CPU y GPU
  * ================================================================ */
 
+/**
+ * @brief Verifica la correctitud de los bloques generados en GPU vs CPU.
+ * 
+ * Realiza una comparación bloque-a-bloque en un entorno secuencial para asegurar
+ * que las optimizaciones en CUDA no han roto el comportamiento matemático determinista.
+ * 
+ * Flujo de ejecución:
+ * 1. Itera por las dimensiones completas X, Y, Z del chunk.
+ * 2. Extrae el bloque de la muestra CPU y la muestra GPU.
+ * 3. Si difieren, incrementa el contador y guarda la posición del primer fallo.
+ * 4. Imprime el resultado en consola (PASS si hay 0 fallos, o la posición del FAIL).
+ * 
+ * @param cpu_blocks Bloques "Baseline" o correctos obtenidos del cálculo secuencial.
+ * @param gpu_blocks Bloques a evaluar provenientes del output del Device (GPU).
+ * @param gpu_label String indicando qué versión se probó (ej: "V1[0]").
+ * @return Entero con la cantidad de bloques que no coinciden. 0 significa éxito total.
+ */
 int verify_chunks(const ChunkBlocks *cpu_blocks, const ChunkBlocks *gpu_blocks,
                   const char *gpu_label) {
     int mismatches = 0;
@@ -186,11 +219,27 @@ int verify_chunks(const ChunkBlocks *cpu_blocks, const ChunkBlocks *gpu_blocks,
 }
 
 /* ================================================================
- * Main
+ * Principal (Main)
  * ================================================================ */
 
+/**
+ * @brief Punto de entrada principal y orquestador del Benchmark.
+ * 
+ * Se encarga de:
+ * 1. Parsear los argumentos por línea de comandos para inicializar variables clave 
+ *    como la semilla, tamaño de grilla, repeticiones y versión.
+ * 2. Reservar la memoria necesaria para la simulación en el host (CPU).
+ * 3. Ejecutar secuencialmente las arquitecturas escogidas (CPU, V1, V2, V3).
+ * 4. Controlar y registrar los tiempos de ejecución mediante `timer.h`.
+ * 5. Invocar a `verify_chunks` y a `export_heightmap_ppm` como salidas del benchmark.
+ * 6. Generar e imprimir las estadísticas consolidadas o un CSV resultante.
+ * 
+ * @param argc Cantidad de argumentos pasados en la consola.
+ * @param argv Arreglo con los argumentos textuales de consola.
+ * @return Código de error (0 en éxito).
+ */
 int main(int argc, char **argv) {
-    /* Default parameters */
+    /* Parámetros por defecto */
     uint64_t seed = 12345;
     int grid_x = 1, grid_z = 1;
     int num_runs = 5;
@@ -201,7 +250,7 @@ int main(int argc, char **argv) {
     const char *version = "all";
     const char *output_dir = "output";
 
-    /* Parse arguments */
+    /* Parsear argumentos */
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc)
             seed = (uint64_t)atoll(argv[++i]);
@@ -237,14 +286,14 @@ int main(int argc, char **argv) {
     printf("Benchmark runs: %d\n", num_runs);
     printf("\n");
 
-    /* Initialize noise generator */
+    /* Inicializar generador de ruido */
     printf("Initializing noise generator (seed=%" PRIu64 ")...\n", seed);
     BlendedNoiseData noise;
     blended_noise_init(&noise, seed, 1.0, 1.0, 80.0, 160.0, 8.0);
 
     TerrainConfig cfg = terrain_config_overworld();
 
-    /* Allocate memory */
+    /* Asignar memoria */
     DensityGrid *cpu_grids = (DensityGrid *)calloc(total_chunks, sizeof(DensityGrid));
     ChunkBlocks *cpu_blocks = (ChunkBlocks *)calloc(total_chunks, sizeof(ChunkBlocks));
     Heightmap *cpu_hmaps = (Heightmap *)calloc(total_chunks, sizeof(Heightmap));
@@ -264,7 +313,7 @@ int main(int argc, char **argv) {
     BenchStats stats_v1, stats_v2, stats_v3;
 #endif
 
-    /* ============ CPU Sequential ============ */
+    /* ============ Secuencial en CPU ============ */
     if (run_cpu) {
         printf("\n--- CPU Sequential ---\n");
         bench_init(&stats_cpu, "CPU", num_runs);
@@ -283,7 +332,7 @@ int main(int argc, char **argv) {
 
         bench_print(&stats_cpu);
 
-        /* Compute heightmaps and export */
+        /* Computar heightmaps y exportar */
         for (int i = 0; i < total_chunks; i++) {
             compute_heightmap(&cpu_blocks[i], &cpu_hmaps[i]);
         }
@@ -295,7 +344,7 @@ int main(int argc, char **argv) {
     }
 
 #ifdef USE_CUDA
-    /* ============ CUDA V1: Basic ============ */
+    /* ============ CUDA V1: Básico ============ */
     if (run_v1) {
         printf("\n--- CUDA V1 (Basic Parallelization) ---\n");
         bench_init(&stats_v1, "CUDA_V1", num_runs);
@@ -324,7 +373,7 @@ int main(int argc, char **argv) {
 
         bench_print(&stats_v1);
 
-        /* Verify against CPU */
+        /* Verificar contra CPU */
         if (do_verify && run_cpu) {
             printf("\nVerification (V1 vs CPU):\n");
             for (int i = 0; i < total_chunks; i++) {
@@ -334,7 +383,7 @@ int main(int argc, char **argv) {
             }
         }
 
-        /* Export heightmap */
+        /* Exportar heightmap */
         Heightmap *v1_hmaps = (Heightmap *)calloc(total_chunks, sizeof(Heightmap));
         for (int i = 0; i < total_chunks; i++)
             compute_heightmap(&v1_blocks[i], &v1_hmaps[i]);
@@ -347,7 +396,7 @@ int main(int argc, char **argv) {
         cuda_v1_free(&v1_state);
     }
 
-    /* ============ CUDA V2: Shared Memory ============ */
+    /* ============ CUDA V2: Memoria Compartida ============ */
     if (run_v2) {
         printf("\n--- CUDA V2 (Shared Memory + Constant Memory) ---\n");
         bench_init(&stats_v2, "CUDA_V2", num_runs);
@@ -402,7 +451,7 @@ int main(int argc, char **argv) {
         printf("\n--- CUDA V3 (CUDA Streams + Unified Memory) ---\n");
         bench_init(&stats_v3, "CUDA_V3", num_runs);
 
-        int num_streams = (total_chunks < MAX_STREAMS) ? total_chunks : MAX_STREAMS;
+        int num_streams = (total_chunks < 16) ? total_chunks : 16;
         CUDAV3State v3_state = {0};
         cuda_v3_init(&v3_state, &noise, num_streams);
 
@@ -449,7 +498,7 @@ int main(int argc, char **argv) {
     }
 #endif
 
-    /* ============ Summary ============ */
+    /* ============ Resumen ============ */
     printf("\n========== PERFORMANCE SUMMARY ==========\n");
     printf("Chunk grid: %d x %d = %d chunks\n", grid_x, grid_z, total_chunks);
     printf("Total blocks: %d per chunk, %d total\n", TOTAL_BLOCKS, TOTAL_BLOCKS * total_chunks);
@@ -480,7 +529,7 @@ int main(int argc, char **argv) {
     }
 #endif
 
-    /* Export CSV */
+    /* Exportar CSV */
     if (num_stats > 0) {
         char csv_fn[512];
         snprintf(csv_fn, sizeof(csv_fn), "%s/benchmark_%dx%d.csv",
@@ -490,7 +539,7 @@ int main(int argc, char **argv) {
 
     printf("\n==========================================\n");
 
-    /* Cleanup */
+    /* Limpieza */
     for (int i = 0; i < num_stats; i++) bench_free(&all_stats[i]);
     free(cpu_grids);
     free(cpu_blocks);

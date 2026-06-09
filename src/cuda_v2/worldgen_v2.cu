@@ -1,27 +1,27 @@
 /*
- * worldgen_v2.cu - CUDA Version 2: Shared Memory + Constant Memory + Tiling
+ * worldgen_v2.cu - CUDA Versión 2: Memoria Compartida + Memoria Constante + Tiling
  *
- * Optimizations applied (theoretical justification):
+ * Optimizaciones aplicadas (justificación teórica):
  *
- * 1. SHARED MEMORY for permutation tables:
- *    - The 256-byte permutation table has random access patterns (hash lookups)
- *    - Global memory latency: ~400-600 cycles
- *    - Shared memory latency: ~5-10 cycles (40-120x faster)
- *    - Each ImprovedNoise evaluation does ~12 perm lookups → ~7200 cycles saved/point
+ * 1. MEMORIA COMPARTIDA para tablas de permutación:
+ *    - La tabla de permutación de 256 bytes tiene patrones de acceso aleatorios (búsquedas hash)
+ *    - Latencia de la memoria global: ~400-600 ciclos
+ *    - Latencia de la memoria compartida: ~5-10 ciclos (40-120x más rápida)
+ *    - Cada evaluación de ImprovedNoise hace ~12 búsquedas en permutación → ~7200 ciclos ahorrados/punto
  *
- * 2. CONSTANT MEMORY for noise parameters:
- *    - xzMultiplier, yMultiplier, xzFactor, etc. are read-only and uniform across threads
- *    - Constant memory is cached and broadcast to all threads in a warp
- *    - Eliminates redundant global memory reads
+ * 2. MEMORIA CONSTANTE para parámetros de ruido:
+ *    - xzMultiplier, yMultiplier, xzFactor, etc. son de solo lectura y uniformes entre hilos
+ *    - La memoria constante se almacena en caché y se transmite a todos los hilos en un warp
+ *    - Elimina lecturas redundantes de memoria global
  *
- * 3. COLUMN-BASED TILING:
- *    - Process one XZ column per thread block (all Y levels)
- *    - Reuse transformed X,Z coordinates across all Y evaluations
- *    - Better cache utilization for the permutation table
+ * 3. TILING BASADO EN COLUMNAS:
+ *    - Procesa una columna XZ por bloque de hilos (todos los niveles Y)
+ *    - Reutiliza las coordenadas transformadas X,Z en todas las evaluaciones Y
+ *    - Mejor utilización de caché para la tabla de permutación
  *
- * 4. LOOP UNROLLING with #pragma unroll:
- *    - Octave loops (8 and 16 iterations) have fixed bounds
- *    - Unrolling eliminates branch overhead and enables ILP
+ * 4. DESENROLLADO DE BUCLES con #pragma unroll:
+ *    - Los bucles de octavas (8 y 16 iteraciones) tienen límites fijos
+ *    - El desenrollado elimina la sobrecarga de saltos y permite paralelismo a nivel de instrucciones (ILP)
  */
 
 #include "../common/noise.h"
@@ -38,10 +38,10 @@
 } while(0)
 
 /* ================================================================
- * Constant memory: noise configuration parameters
+ * Memoria constante: parámetros de configuración de ruido
  *
- * These values are uniform across all threads and benefit from
- * the constant memory cache (8KB, broadcast to warp).
+ * Estos valores son uniformes entre todos los hilos y se benefician de
+ * la caché de memoria constante (8KB, transmisión a nivel de warp).
  * ================================================================ */
 
 typedef struct {
@@ -49,7 +49,7 @@ typedef struct {
     double xzFactor, yFactor;
     double smearScaleMultiplier;
 
-    /* Octave offsets (packed) */
+    /* Offsets de octava (empaquetados) */
     double min_xo[MAX_OCTAVES], min_yo[MAX_OCTAVES], min_zo[MAX_OCTAVES];
     double max_xo[MAX_OCTAVES], max_yo[MAX_OCTAVES], max_zo[MAX_OCTAVES];
     double main_xo[MAX_OCTAVES], main_yo[MAX_OCTAVES], main_zo[MAX_OCTAVES];
@@ -61,7 +61,7 @@ typedef struct {
 __constant__ ConstNoiseParams d_params;
 
 /* ================================================================
- * Global memory: permutation tables (loaded to shared per block)
+ * Memoria global: tablas de permutación (cargadas a compartida por bloque)
  * ================================================================ */
 
 typedef struct {
@@ -70,7 +70,18 @@ typedef struct {
     uint8_t main_perm[MAX_OCTAVES][PERM_SIZE];
 } GPUPermTables;
 
-/* Pack host data into GPU structures */
+/**
+ * @brief Empaqueta los datos de ruido del Host a las estructuras V2 de GPU.
+ * 
+ * A diferencia de V1, aquí los parámetros escalares se separan en un `ConstNoiseParams` 
+ * que residirá en la Memoria Constante (Constant Memory), y las tablas de permutaciones
+ * van a `GPUPermTables` que residirán en la memoria global pero que serán copiadas a 
+ * la memoria compartida (Shared Memory) por bloque.
+ * 
+ * @param bn Datos originales del host.
+ * @param params Puntero al struct de parámetros constantes a rellenar.
+ * @param perms Puntero al struct de tablas de permutación a rellenar.
+ */
 void pack_noise_v2(const BlendedNoiseData *bn, ConstNoiseParams *params, GPUPermTables *perms) {
     memset(params, 0, sizeof(ConstNoiseParams));
     memset(perms, 0, sizeof(GPUPermTables));
@@ -117,10 +128,29 @@ void pack_noise_v2(const BlendedNoiseData *bn, ConstNoiseParams *params, GPUPerm
  * Device helpers (using shared memory for permutation lookups)
  * ================================================================ */
 
+/**
+ * @brief Muestreo de tabla de permutación optimizado desde Shared Memory.
+ * @param shared_p Puntero a la tabla de permutación cargada en Shared Memory.
+ * @param idx Índice a buscar.
+ * @return El valor pseudoaleatorio extraído.
+ */
 __device__ static inline int s_perm(const uint8_t *shared_p, int idx) {
     return shared_p[idx & 0xFF] & 0xFF;
 }
 
+/**
+ * @brief Evalúa Perlin Noise (ImprovedNoise) accediendo a Shared Memory.
+ * 
+ * Esta es la misma lógica algorítmica de Perlin Noise 3D que en V1 y CPU,
+ * pero toma un puntero `sp` que apunta a un área de Memoria Compartida (Shared Memory)
+ * L1 del Streaming Multiprocessor actual, reduciendo drásticamente la latencia.
+ * 
+ * @param sp Tabla de permutación en Shared Memory (256 bytes).
+ * @param xo, yo, zo Offsets de coordenadas para la octava.
+ * @param x, y, z Coordenadas del bloque.
+ * @param yScale, yMax Ajustes de altura vertical.
+ * @return Densidad de esta capa de ruido.
+ */
 __device__ static double d_improved_noise_sm(const uint8_t *sp,
                                               double xo, double yo, double zo,
                                               double x, double y, double z,
@@ -169,29 +199,44 @@ __device__ static double d_improved_noise_sm(const uint8_t *sp,
 }
 
 /* ================================================================
- * KERNEL: Fused density + interpolation + block fill
+ * KERNEL: Fusión de densidad + interpolación + relleno de bloques
  *
- * Grid: dim3(DENSITY_X, DENSITY_Z, 1) — one block per XZ column
- * Block: dim3(DENSITY_Y, 1, 1)       — one thread per Y level
+ * Grid: dim3(DENSITY_X, DENSITY_Z, 1) — un bloque por columna XZ
+ * Block: dim3(DENSITY_Y, 1, 1)        — un hilo por nivel Y
  *
- * Each block:
- *  1. Cooperatively loads current octave's perm table to shared memory
- *  2. Computes density for its column
- *  3. Writes densities to shared, then interpolates blocks
+ * Cada bloque:
+ *  1. Carga cooperativamente la tabla de permutación de la octava actual a memoria compartida
+ *  2. Computa la densidad para su columna
+ *  3. Escribe las densidades a compartida, y luego interpola los bloques
  * ================================================================ */
 
-/* Shared memory layout per block:
- * - 256 bytes: current permutation table being evaluated
- * - DENSITY_Y doubles: density values for this column
+/**
+ * @brief Kernel V2 de cálculo de densidad. Utiliza Shared Memory, Constant Memory y Tiling.
+ * 
+ * Se lanza usando Tiling por Columnas:
+ * Grid: `dim3(DENSITY_X, DENSITY_Z, 1)` -> Cada bloque procesa una columna XZ completa.
+ * Block: `dim3(DENSITY_Y, 1, 1)` -> Cada hilo del bloque procesa un nivel Y distinto.
+ * 
+ * Flujo de ejecución:
+ * 1. Mapea constantes matemáticas desde `d_params` (Constant Memory).
+ * 2. Un thread cooperativo lee las permutaciones de octava actual a memoria compartida.
+ * 3. Ejecuta `__syncthreads()` para asegurar que la tabla esté disponible para todos.
+ * 4. Computa el ruido de cada sección (Main, Min, Max) aplicando unrolling de bucles.
+ * 5. Combina el valor y aplica el gradiente vertical antes de escribir en memoria global.
+ * 
+ * @param perms Tablas de permutaciones en memoria global.
+ * @param density_out Salida de la cuadrícula tridimensional de densidades.
+ * @param base_x, base_z Offset de mundo para el chunk actual.
+ * @param min_y, cell_width, cell_height Parámetros espaciales.
  */
 __global__ void compute_density_v2(const GPUPermTables *perms,
                                     double *density_out,
                                     int base_x, int base_z,
                                     int min_y, int cell_width, int cell_height) {
-    /* Block = XZ column, thread = Y level */
-    int dx = blockIdx.x;  /* density X index [0..4] */
-    int dz = blockIdx.y;  /* density Z index [0..4] */
-    int dy = threadIdx.x; /* density Y index [0..48] */
+    /* Bloque = columna XZ, hilo = nivel Y */
+    int dx = blockIdx.x;  /* índice X de densidad [0..4] */
+    int dz = blockIdx.y;  /* índice Z de densidad [0..4] */
+    int dy = threadIdx.x; /* índice Y de densidad [0..48] */
 
     if (dx >= DENSITY_X || dz >= DENSITY_Z || dy >= DENSITY_Y) return;
 
@@ -199,7 +244,7 @@ __global__ void compute_density_v2(const GPUPermTables *perms,
     int world_y = min_y + dy * cell_height;
     int world_z = base_z + dz * cell_width;
 
-    /* Read params from constant memory */
+    /* Leer parámetros desde la memoria constante */
     double bx = (double)world_x * d_params.xzMultiplier;
     double by = (double)world_y * d_params.yMultiplier;
     double bz = (double)world_z * d_params.xzMultiplier;
@@ -211,10 +256,10 @@ __global__ void compute_density_v2(const GPUPermTables *perms,
     double ySmear = d_params.yMultiplier * d_params.smearScaleMultiplier;
     double ySmearFactor = ySmear / d_params.yFactor;
 
-    /* Shared memory for permutation table (reused per octave) */
+    /* Memoria compartida para la tabla de permutación (reutilizada por octava) */
     __shared__ uint8_t s_perm_table[PERM_SIZE];
 
-    /* === Phase 1: Main noise (8 octaves) === */
+    /* === Fase 1: Ruido principal (8 octavas) === */
     double mainVal = 0.0;
     double freq = 1.0;
 
@@ -222,9 +267,9 @@ __global__ void compute_density_v2(const GPUPermTables *perms,
     for (int oct = 0; oct < 8; oct++) {
         int idx = d_params.main_num_octaves - 1 - oct;
         if (d_params.main_valid[idx]) {
-            /* Cooperatively load this octave's permutation table */
-            if (threadIdx.x < PERM_SIZE) {
-                s_perm_table[threadIdx.x] = perms->main_perm[idx][threadIdx.x];
+            /* Cargar cooperativamente la tabla de permutación de esta octava */
+            for (int i = threadIdx.x; i < PERM_SIZE; i += blockDim.x) {
+                s_perm_table[i] = perms->main_perm[idx][i];
             }
             __syncthreads();
 
@@ -244,7 +289,7 @@ __global__ void compute_density_v2(const GPUPermTables *perms,
     int skipMin = (t >= 1.0);
     int skipMax = (t <= 0.0);
 
-    /* === Phase 2: Min/Max limit noise (16 octaves each) === */
+    /* === Fase 2: Ruido de límite Mínimo/Máximo (16 octavas cada uno) === */
     double minVal = 0.0, maxVal = 0.0;
     freq = 1.0;
 
@@ -257,29 +302,33 @@ __global__ void compute_density_v2(const GPUPermTables *perms,
         double wz = perlin_wrap(bz * freq);
         double yS = ySmear * freq;
 
-        /* Min limit noise */
-        if (!skipMin && d_params.min_valid[idx]) {
-            if (threadIdx.x < PERM_SIZE) {
-                s_perm_table[threadIdx.x] = perms->min_perm[idx][threadIdx.x];
+        /* Ruido de límite mínimo */
+        if (d_params.min_valid[idx]) {
+            for (int i = threadIdx.x; i < PERM_SIZE; i += blockDim.x) {
+                s_perm_table[i] = perms->min_perm[idx][i];
             }
             __syncthreads();
 
-            minVal += d_improved_noise_sm(s_perm_table,
-                                          d_params.min_xo[idx], d_params.min_yo[idx], d_params.min_zo[idx],
-                                          wx, wy, wz, yS, by * freq) / freq;
+            if (!skipMin) {
+                minVal += d_improved_noise_sm(s_perm_table,
+                                              d_params.min_xo[idx], d_params.min_yo[idx], d_params.min_zo[idx],
+                                              wx, wy, wz, yS, by * freq) / freq;
+            }
             __syncthreads();
         }
 
-        /* Max limit noise */
-        if (!skipMax && d_params.max_valid[idx]) {
-            if (threadIdx.x < PERM_SIZE) {
-                s_perm_table[threadIdx.x] = perms->max_perm[idx][threadIdx.x];
+        /* Ruido de límite máximo */
+        if (d_params.max_valid[idx]) {
+            for (int i = threadIdx.x; i < PERM_SIZE; i += blockDim.x) {
+                s_perm_table[i] = perms->max_perm[idx][i];
             }
             __syncthreads();
 
-            maxVal += d_improved_noise_sm(s_perm_table,
-                                          d_params.max_xo[idx], d_params.max_yo[idx], d_params.max_zo[idx],
-                                          wx, wy, wz, yS, by * freq) / freq;
+            if (!skipMax) {
+                maxVal += d_improved_noise_sm(s_perm_table,
+                                              d_params.max_xo[idx], d_params.max_yo[idx], d_params.max_zo[idx],
+                                              wx, wy, wz, yS, by * freq) / freq;
+            }
             __syncthreads();
         }
 
@@ -287,13 +336,25 @@ __global__ void compute_density_v2(const GPUPermTables *perms,
     }
 
     double density = clampedLerp(t, minVal / 512.0, maxVal / 512.0) / 128.0;
+    /* Añadir gradiente de altura a la densidad para que sea sólido abajo y aire arriba */
+    density += (64.0 - world_y) / 64.0;
 
-    /* Store result */
+    /* Almacenar resultado */
     int out_idx = dx * DENSITY_Y * DENSITY_Z + dy * DENSITY_Z + dz;
     density_out[out_idx] = density;
 }
 
-/* Interpolation kernel: same as v1 but using constant memory for config */
+/**
+ * @brief Kernel V2: Interpolación de densidad (Igual lógica que V1, con memoria constante).
+ * 
+ * Recupera la red de densidades precalculadas y decide trilinealmente 
+ * el tipo de bloque a asignar. Utiliza 1 hilo por bloque (98304 hilos/chunk).
+ * 
+ * @param density La grilla precalculada de densidad.
+ * @param blocks_out Array resultante plano de IDs de bloques.
+ * @param min_y, sea_level, cell_width, cell_height, height, cells_x, cells_y, cells_z
+ *        Parámetros dimensionales y configurativos del mundo.
+ */
 __global__ void interpolate_fill_v2(const double *density,
                                      uint8_t *blocks_out,
                                      int min_y, int sea_level,
@@ -355,15 +416,25 @@ typedef struct {
     int initialized;
 } CUDAV2State;
 
+/**
+ * @brief Inicializa el estado para CUDA V2.
+ * 
+ * Carga los parámetros `ConstNoiseParams` a la Constant Memory del dispositivo
+ * (`d_params`) usando `cudaMemcpyToSymbol`, y aloja la memoria para las tablas
+ * de permutación globales, las cuales luego se transferirán por bloque a Shared Memory.
+ * 
+ * @param state Puntero al estado persistente del generador V2.
+ * @param noise Configuración del ruido desde la CPU.
+ */
 extern "C" void cuda_v2_init(CUDAV2State *state, const BlendedNoiseData *noise) {
     ConstNoiseParams h_params;
     GPUPermTables h_perms;
     pack_noise_v2(noise, &h_params, &h_perms);
 
-    /* Upload to constant memory */
+    /* Subir a la memoria constante */
     CUDA_CHECK(cudaMemcpyToSymbol(d_params, &h_params, sizeof(ConstNoiseParams)));
 
-    /* Upload permutation tables to global (will be loaded to shared per block) */
+    /* Subir tablas de permutación a global (serán cargadas a compartida por bloque) */
     CUDA_CHECK(cudaMalloc(&state->d_perms, sizeof(GPUPermTables)));
     CUDA_CHECK(cudaMemcpy(state->d_perms, &h_perms, sizeof(GPUPermTables), cudaMemcpyHostToDevice));
 
@@ -373,6 +444,20 @@ extern "C" void cuda_v2_init(CUDAV2State *state, const BlendedNoiseData *noise) 
     state->initialized = 1;
 }
 
+/**
+ * @brief Genera un chunk llamando secuencialmente a los Kernels V2.
+ * 
+ * Flujo de ejecución:
+ * 1. Calcula los parámetros y dimensiones locales.
+ * 2. Lanza `compute_density_v2` organizando los hilos en Columnas (Tiling).
+ * 3. Lanza `interpolate_fill_v2` para rellenar los tipos de bloque.
+ * 4. Descarga el arreglo de bloques de GPU a CPU.
+ * 
+ * @param state Instancia inicializada de V2.
+ * @param chunk_pos Posición X,Z a generar.
+ * @param cfg Configuración dimensional del terreno.
+ * @param blocks_out Buffer Host donde depositar el resultado final.
+ */
 extern "C" void cuda_v2_generate(CUDAV2State *state,
                                   ChunkPos chunk_pos,
                                   const TerrainConfig *cfg,
@@ -384,16 +469,16 @@ extern "C" void cuda_v2_generate(CUDAV2State *state,
     int cells_y = cfg->height / cfg->cell_height;
     int cells_z = CHUNK_XZ / cfg->cell_width;
 
-    /* Kernel 1: Column-based density (1 block per XZ column, DENSITY_Y threads/block) */
-    dim3 grid1(DENSITY_X, DENSITY_Z, 1);    /* 5×5 = 25 blocks */
-    dim3 block1(DENSITY_Y, 1, 1);            /* 49 threads per block */
+    /* Kernel 1: Densidad basada en columnas (1 bloque por columna XZ, DENSITY_Y hilos/bloque) */
+    dim3 grid1(DENSITY_X, DENSITY_Z, 1);    /* 5×5 = 25 bloques */
+    dim3 block1(DENSITY_Y, 1, 1);            /* 49 hilos por bloque */
 
     compute_density_v2<<<grid1, block1>>>(
         state->d_perms, state->d_density,
         base_x, base_z,
         cfg->min_y, cfg->cell_width, cfg->cell_height);
 
-    /* Kernel 2: Interpolation */
+    /* Kernel 2: Interpolación */
     int total_blocks = TOTAL_BLOCKS;
     int bs = 256;
     int gs = (total_blocks + bs - 1) / bs;
@@ -408,6 +493,10 @@ extern "C" void cuda_v2_generate(CUDAV2State *state,
                           TOTAL_BLOCKS * sizeof(uint8_t), cudaMemcpyDeviceToHost));
 }
 
+/**
+ * @brief Libera los recursos de V2 en la memoria de la GPU.
+ * @param state Estado inicializado V2.
+ */
 extern "C" void cuda_v2_free(CUDAV2State *state) {
     if (state->initialized) {
         cudaFree(state->d_perms);

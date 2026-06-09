@@ -44,10 +44,10 @@ static inline double cpu_timer_stop(CPUTimer *t) {
 #endif
 
 /*
- * Benchmark statistics for multiple runs.
+ * Estadísticas de benchmark para múltiples ejecuciones.
  */
 typedef struct {
-    double *times;     /* Array of measured times in ms */
+    double *times;     /* Arreglo de tiempos medidos en ms */
     int count;
     int capacity;
     const char *label;
@@ -94,6 +94,10 @@ static inline double bench_stddev(const BenchStats *b) {
     return sqrt(sum / b->count);
 }
 
+/**
+ * @brief Imprime las métricas recopiladas por consola.
+ * @param b Estructura con las estadísticas calculadas (min, max, mean, stddev).
+ */
 static inline void bench_print(const BenchStats *b) {
     printf("  %-20s: mean=%.3f ms  min=%.3f ms  max=%.3f ms  std=%.3f ms  (n=%d)\n",
            b->label, bench_mean(b), bench_min(b), bench_max(b), bench_stddev(b), b->count);
@@ -104,8 +108,13 @@ static inline void bench_free(BenchStats *b) {
     b->times = NULL;
 }
 
-/*
- * Export benchmark results to CSV file.
+/**
+ * @brief Exporta las métricas recopiladas a un archivo CSV.
+ * 
+ * Útil para realizar gráficas comparativas entre iteraciones.
+ * @param filename Ruta al archivo de destino.
+ * @param stats Arreglo con múltiples estadísticas de benchmark.
+ * @param num_stats Cantidad de entradas de benchmark.
  */
 static inline void bench_export_csv(const char *filename, BenchStats *stats, int num_stats) {
     FILE *f = fopen(filename, "w");

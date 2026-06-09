@@ -6,14 +6,14 @@
 #include <string.h>
 
 /*
- * Structures for Minecraft's noise generation pipeline.
- * Translated from the decompiled Java source:
+ * Estructuras para el pipeline de generación de ruido de Minecraft.
+ * Traducido del código fuente decompilado de Java:
  *   - ImprovedNoise.java  → ImprovedNoiseData
  *   - PerlinNoise.java    → PerlinNoiseData
  *   - BlendedNoise.java   → BlendedNoiseData
  */
 
-/* ===== Random Number Generator (Minecraft's LegacyRandomSource) ===== */
+/* ===== Generador de Números Aleatorios (LegacyRandomSource de Minecraft) ===== */
 
 typedef struct {
     uint64_t seed;
@@ -46,23 +46,23 @@ HOST_DEVICE static inline double mcrandom_next_double(MCRandom *r) {
     return (double)((hi << 27) + lo) / (double)(1LL << 53);
 }
 
-/* Consume 'count' random values (for skipping, like RandomSource.consumeCount) */
+/* Consume 'count' valores aleatorios (para saltarlos, similar a RandomSource.consumeCount) */
 HOST_DEVICE static inline void mcrandom_skip(MCRandom *r, int count) {
     for (int i = 0; i < count; i++) {
         mcrandom_next(r, 1);
     }
 }
 
-/* ===== ImprovedNoise (from ImprovedNoise.java) ===== */
+/* ===== ImprovedNoise (de ImprovedNoise.java) ===== */
 
 #define PERM_SIZE 256
 
 typedef struct {
-    uint8_t p[PERM_SIZE]; /* Permutation table */
-    double xo, yo, zo;    /* Random offsets */
+    uint8_t p[PERM_SIZE]; /* Tabla de permutación */
+    double xo, yo, zo;    /* Offsets aleatorios */
 } ImprovedNoiseData;
 
-/* Initialize permutation table and offsets from random source */
+/* Inicializa la tabla de permutación y los offsets desde el generador aleatorio */
 HOST_DEVICE static inline void improved_noise_init(ImprovedNoiseData *n, MCRandom *r) {
     n->xo = mcrandom_next_double(r) * 256.0;
     n->yo = mcrandom_next_double(r) * 256.0;
@@ -71,7 +71,7 @@ HOST_DEVICE static inline void improved_noise_init(ImprovedNoiseData *n, MCRando
     for (int i = 0; i < PERM_SIZE; i++) {
         n->p[i] = (uint8_t)i;
     }
-    /* Fisher-Yates shuffle */
+    /* Mezcla de Fisher-Yates */
     for (int i = 0; i < PERM_SIZE; i++) {
         int j = mcrandom_next_int(r, PERM_SIZE - i);
         uint8_t tmp = n->p[i];
@@ -80,14 +80,26 @@ HOST_DEVICE static inline void improved_noise_init(ImprovedNoiseData *n, MCRando
     }
 }
 
-/* Permutation lookup (wraps around 256) */
+/* Búsqueda en la permutación (hace wrap en 256) */
 HOST_DEVICE static inline int perm(const ImprovedNoiseData *n, int idx) {
     return n->p[idx & 0xFF] & 0xFF;
 }
 
-/*
- * Core Perlin noise sample with trilinear interpolation.
- * Translated from ImprovedNoise.sampleAndLerp()
+/**
+ * @brief Evalúa la función de ruido Perlin principal con interpolación trilineal.
+ * 
+ * Flujo:
+ * 1. Suma el offset de la octava.
+ * 2. Divide la coordenada en parte entera (i) y fraccional (d).
+ * 3. Busca hashes en la tabla de permutación.
+ * 4. Calcula 8 productos punto (grad_dot) con los vectores de gradiente de las esquinas de un cubo.
+ * 5. Interpola estos resultados trilinealmente usando el peso suavizado (`smoothstep`).
+ * 
+ * @param n Octava de ruido inicializada.
+ * @param x,y,z Coordenadas tridimensionales.
+ * @param yScale Factor de escala vertical, usado en legados.
+ * @param yMax Altura tope para clipping de la interpolación Y.
+ * @return Valor flotante de ruido pseudo-aleatorio continuo.
  */
 HOST_DEVICE static inline double improved_noise_sample(const ImprovedNoiseData *n,
                                                        double x, double y, double z,
@@ -104,7 +116,7 @@ HOST_DEVICE static inline double improved_noise_sample(const ImprovedNoiseData *
     double dy = py - (double)iy;
     double dz = pz - (double)iz;
 
-    /* Handle y quantization (for legacy compatibility) */
+    /* Maneja la cuantización de y (para compatibilidad legada) */
     double dyLerp;
     if (yScale != 0.0) {
         double yTarget = (yMax >= 0.0 && yMax < dy) ? yMax : dy;
@@ -113,7 +125,7 @@ HOST_DEVICE static inline double improved_noise_sample(const ImprovedNoiseData *
         dyLerp = 0.0;
     }
 
-    /* Permutation hash lookups */
+    /* Búsquedas de hash en la permutación */
     int h0 = perm(n, ix);
     int h1 = perm(n, ix + 1);
     int h00 = perm(n, h0 + iy);
@@ -121,39 +133,39 @@ HOST_DEVICE static inline double improved_noise_sample(const ImprovedNoiseData *
     int h10 = perm(n, h1 + iy);
     int h11 = perm(n, h1 + iy + 1);
 
-    /* 8 gradient dot products at cube corners */
+    /* 8 productos punto con el gradiente en las esquinas del cubo */
     double g000 = grad_dot(GRADIENT[perm(n, h00 + iz) & 15],     dx,       dy - dyLerp, dz);
     double g100 = grad_dot(GRADIENT[perm(n, h10 + iz) & 15],     dx - 1.0, dy - dyLerp, dz);
-    double g010 = grad_dot(GRADIENT[perm(n, h01 + iz) & 15],     dx,       dy - 1.0 - dyLerp, dz);     /* Note: original uses dy-1.0 for the lerp but dyLerp for the computation position */
-    double g110 = grad_dot(GRADIENT[perm(n, h11 + iz) & 15],     dx - 1.0, dy - 1.0 - dyLerp, dz);     /* We follow the exact Java code behavior */
+    double g010 = grad_dot(GRADIENT[perm(n, h01 + iz) & 15],     dx,       dy - 1.0 - dyLerp, dz);     /* Nota: el original usa dy-1.0 para el lerp pero dyLerp para la posición de cálculo */
+    double g110 = grad_dot(GRADIENT[perm(n, h11 + iz) & 15],     dx - 1.0, dy - 1.0 - dyLerp, dz);     /* Seguimos el comportamiento exacto del código Java */
     double g001 = grad_dot(GRADIENT[perm(n, h00 + iz + 1) & 15], dx,       dy - dyLerp, dz - 1.0);
     double g101 = grad_dot(GRADIENT[perm(n, h10 + iz + 1) & 15], dx - 1.0, dy - dyLerp, dz - 1.0);
     double g011 = grad_dot(GRADIENT[perm(n, h01 + iz + 1) & 15], dx,       dy - 1.0 - dyLerp, dz - 1.0);
     double g111 = grad_dot(GRADIENT[perm(n, h11 + iz + 1) & 15], dx - 1.0, dy - 1.0 - dyLerp, dz - 1.0);
 
-    /* Correct behavior from ImprovedNoise.java:
-     * sampleAndLerp uses smoothstep(dx) for X, smoothstep(dy_original) for Y, smoothstep(dz) for Z
-     * Note: Y smoothstep uses the ORIGINAL dy, not the dyLerp-adjusted one */
+    /* Comportamiento correcto de ImprovedNoise.java:
+     * sampleAndLerp usa smoothstep(dx) para X, smoothstep(dy_original) para Y, smoothstep(dz) para Z
+     * Nota: El smoothstep de Y usa el dy ORIGINAL, no el ajustado por dyLerp */
     double sx = smoothstep(dx);
-    double sy = smoothstep(dy);  /* Original dy for interpolation weight */
+    double sy = smoothstep(dy);  /* dy original para el peso de la interpolación */
     double sz = smoothstep(dz);
 
     return lerp3(sx, sy, sz, g000, g100, g010, g110, g001, g101, g011, g111);
 }
 
-/* Simple 3-arg noise (no y quantization) */
+/* Ruido simple con 3 argumentos (sin cuantización de y) */
 HOST_DEVICE static inline double improved_noise_simple(const ImprovedNoiseData *n,
                                                        double x, double y, double z) {
     return improved_noise_sample(n, x, y, z, 0.0, 0.0);
 }
 
-/* ===== PerlinNoise (multi-octave, from PerlinNoise.java) ===== */
+/* ===== PerlinNoise (múltiples octavas, de PerlinNoise.java) ===== */
 
 #define MAX_OCTAVES 16
 
 typedef struct {
     ImprovedNoiseData octaves[MAX_OCTAVES];
-    int valid[MAX_OCTAVES]; /* 1 if this octave exists, 0 if null */
+    int valid[MAX_OCTAVES]; /* 1 si la octava existe, 0 si es nula */
     double amplitudes[MAX_OCTAVES];
     int num_octaves;
     int first_octave;
@@ -162,35 +174,35 @@ typedef struct {
     double max_value;
 } PerlinNoiseData;
 
-/* PerlinNoise.wrap() - prevents precision loss at large coordinates */
+/* PerlinNoise.wrap() - previene pérdida de precisión en coordenadas grandes */
 HOST_DEVICE static inline double perlin_wrap(double v) {
     return v - (double)mth_lfloor(v / 3.3554432e7 + 0.5) * 3.3554432e7;
 }
 
 /*
- * Initialize a multi-octave Perlin noise generator (legacy mode for BlendedNoise).
- * first_octave: negative = lower frequency octaves included
- * num_octaves: total number of octaves
+ * Inicializa un generador de ruido Perlin multi-octava (modo legado para BlendedNoise).
+ * first_octave: negativo = incluye octavas de menor frecuencia
+ * num_octaves: cantidad total de octavas
  */
 static inline void perlin_noise_init_legacy(PerlinNoiseData *pn, MCRandom *r,
                                             int first_octave, int num_octaves) {
     pn->first_octave = first_octave;
     pn->num_octaves = num_octaves;
 
-    int neg_first = -first_octave; /* Index of octave 0 in array */
+    int neg_first = -first_octave; /* Índice de la octava 0 en el arreglo */
 
     for (int i = 0; i < num_octaves; i++) {
         pn->amplitudes[i] = 1.0;
         pn->valid[i] = 0;
     }
 
-    /* Mark which octaves are active */
+    /* Marca cuáles octavas están activas */
     for (int oct = first_octave; oct <= first_octave + num_octaves - 1; oct++) {
         int idx = oct - first_octave;
         pn->amplitudes[idx] = 1.0;
     }
 
-    /* Legacy initialization: first octave uses the base random source */
+    /* Inicialización legada: la primera octava usa el generador de números aleatorios base */
     ImprovedNoiseData base;
     improved_noise_init(&base, r);
 
@@ -201,7 +213,7 @@ static inline void perlin_noise_init_legacy(PerlinNoiseData *pn, MCRandom *r,
         }
     }
 
-    /* Initialize remaining octaves (below octave 0) */
+    /* Inicializa las octavas restantes (por debajo de la octava 0) */
     for (int i = neg_first - 1; i >= 0; i--) {
         if (i < num_octaves) {
             if (pn->amplitudes[i] != 0.0) {
@@ -219,7 +231,7 @@ static inline void perlin_noise_init_legacy(PerlinNoiseData *pn, MCRandom *r,
     pn->lowest_freq_value_factor = pow(2.0, (double)(num_octaves - 1))
                                    / (pow(2.0, (double)num_octaves) - 1.0);
 
-    /* Compute max value */
+    /* Calcula el valor máximo */
     double edge = 0.0;
     double vf = pn->lowest_freq_value_factor;
     for (int i = 0; i < num_octaves; i++) {
@@ -231,9 +243,19 @@ static inline void perlin_noise_init_legacy(PerlinNoiseData *pn, MCRandom *r,
     pn->max_value = edge;
 }
 
-/*
- * Evaluate multi-octave Perlin noise value.
- * Translated from PerlinNoise.getValue() (deprecated/legacy variant)
+/**
+ * @brief Evalúa un ruido Perlin de múltiples octavas sumando frecuencias crecientes.
+ * 
+ * Flujo:
+ * 1. Inicializa un factor de frecuencia y amplitud.
+ * 2. Itera sobre las N octavas disponibles.
+ * 3. Suma a un acumulador el resultado ponderado por la amplitud local.
+ * 4. Multiplica la frecuencia (x2) y divide la amplitud (/2) para la siguiente octava.
+ * 
+ * @param pn Generador multi-octava inicializado.
+ * @param x,y,z Posición a evaluar.
+ * @param yScale,yMax Ajustes opcionales de altura.
+ * @return La suma fractal del ruido.
  */
 HOST_DEVICE static inline double perlin_noise_value(const PerlinNoiseData *pn,
                                                     double x, double y, double z,
@@ -247,7 +269,7 @@ HOST_DEVICE static inline double perlin_noise_value(const PerlinNoiseData *pn,
             double wx = perlin_wrap(x * freq);
             double wy = perlin_wrap(y * freq);
             double wz = perlin_wrap(z * freq);
-            double noise_val = pn->octaves[i].p[0] != 0 || 1 ? /* always true, ensures we use this octave */
+            double noise_val = pn->octaves[i].p[0] != 0 || 1 ? /* siempre cierto, asegura que usamos esta octava */
                 improved_noise_sample(&pn->octaves[i], wx, wy, wz, yScale * freq, yMax * freq) : 0.0;
             result += pn->amplitudes[i] * noise_val * amp;
         }
@@ -258,7 +280,7 @@ HOST_DEVICE static inline double perlin_noise_value(const PerlinNoiseData *pn,
     return result;
 }
 
-/* maxBrokenValue: used to compute the max range */
+/* maxBrokenValue: usado para calcular el rango máximo */
 HOST_DEVICE static inline double perlin_noise_max_broken(const PerlinNoiseData *pn,
                                                          double yMultiplier) {
     double edge = 0.0;
@@ -272,12 +294,12 @@ HOST_DEVICE static inline double perlin_noise_max_broken(const PerlinNoiseData *
     return edge;
 }
 
-/* ===== BlendedNoise (from BlendedNoise.java) ===== */
+/* ===== BlendedNoise (de BlendedNoise.java) ===== */
 
 typedef struct {
-    PerlinNoiseData minLimitNoise; /* 16 octaves (-15 to 0) */
-    PerlinNoiseData maxLimitNoise; /* 16 octaves (-15 to 0) */
-    PerlinNoiseData mainNoise;     /* 8 octaves (-7 to 0)  */
+    PerlinNoiseData minLimitNoise; /* 16 octavas (-15 a 0) */
+    PerlinNoiseData maxLimitNoise; /* 16 octavas (-15 a 0) */
+    PerlinNoiseData mainNoise;     /* 8 octavas (-7 a 0)  */
 
     double xzScale;
     double yScale;
@@ -285,15 +307,15 @@ typedef struct {
     double yFactor;
     double smearScaleMultiplier;
 
-    /* Derived */
+    /* Derivados */
     double xzMultiplier; /* 684.412 * xzScale */
     double yMultiplier;  /* 684.412 * yScale  */
     double maxValue;
 } BlendedNoiseData;
 
 /*
- * Initialize BlendedNoise with Minecraft overworld defaults.
- * Parameters from NoiseRouterData: xzScale=1, yScale=1, xzFactor=80, yFactor=160, smear=8
+ * Inicializa BlendedNoise con los valores por defecto del overworld de Minecraft.
+ * Parámetros de NoiseRouterData: xzScale=1, yScale=1, xzFactor=80, yFactor=160, smear=8
  */
 static inline void blended_noise_init(BlendedNoiseData *bn, uint64_t seed,
                                       double xzScale, double yScale,
@@ -311,26 +333,29 @@ static inline void blended_noise_init(BlendedNoiseData *bn, uint64_t seed,
     bn->xzMultiplier = 684.412 * xzScale;
     bn->yMultiplier = 684.412 * yScale;
 
-    /* min limit noise: 16 octaves from -15 to 0 */
+    /* límite mínimo: 16 octavas desde -15 hasta 0 */
     perlin_noise_init_legacy(&bn->minLimitNoise, &r, -15, 16);
-    /* max limit noise: 16 octaves from -15 to 0 */
+    /* límite máximo: 16 octavas desde -15 hasta 0 */
     perlin_noise_init_legacy(&bn->maxLimitNoise, &r, -15, 16);
-    /* main noise: 8 octaves from -7 to 0 */
+    /* ruido principal: 8 octavas desde -7 hasta 0 */
     perlin_noise_init_legacy(&bn->mainNoise, &r, -7, 8);
 
     bn->maxValue = perlin_noise_max_broken(&bn->minLimitNoise, bn->yMultiplier);
 }
 
-/*
- * Compute blended noise at a 3D point.
- * Translated from BlendedNoise.compute()
- *
- * This is the CORE computation that dominates worldgen time.
- * For each point:
- *   1. mainNoise (8 octaves) → mixing factor t
- *   2. minLimitNoise (16 octaves) → low value (skipped if t >= 1)
- *   3. maxLimitNoise (16 octaves) → high value (skipped if t <= 0)
- *   4. clampedLerp(t, min/512, max/512) / 128
+/**
+ * @brief El cálculo núcleo de toda la generación del mundo: Blended Noise 3D.
+ * 
+ * Flujo de ejecución:
+ * 1. Evalúa el ruido "Principal" (8 octavas) para calcular un factor de interpolación `t`.
+ * 2. Si `t` es `>= 1.0` o `<= 0.0`, se ahorra la computación de uno de los límites.
+ * 3. Evalúa el ruido "Límite Mínimo" (16 octavas) si aplica.
+ * 4. Evalúa el ruido "Límite Máximo" (16 octavas) si aplica.
+ * 5. Mezcla los ruidos límites en función del factor `t` mediante un LERP ajustado.
+ * 
+ * @param bn Datos estáticos del ruido pre-inicializados.
+ * @param blockX,blockY,blockZ Coordenadas de bloque en el mundo a calcular.
+ * @return Densidad de ruido pura.
  */
 HOST_DEVICE static inline double blended_noise_compute(const BlendedNoiseData *bn,
                                                        int blockX, int blockY, int blockZ) {
@@ -345,11 +370,11 @@ HOST_DEVICE static inline double blended_noise_compute(const BlendedNoiseData *b
     double ySmear = bn->yMultiplier * bn->smearScaleMultiplier;
     double ySmearFactor = ySmear / bn->yFactor;
 
-    /* Phase 1: mainNoise (8 octaves) to get mixing factor */
+    /* Fase 1: ruido principal (8 octavas) para obtener el factor de mezcla */
     double mainVal = 0.0;
     double mainFreq = 1.0;
     for (int oct = 0; oct < 8; oct++) {
-        int idx = bn->mainNoise.num_octaves - 1 - oct; /* getOctaveNoise reverses */
+        int idx = bn->mainNoise.num_octaves - 1 - oct; /* getOctaveNoise invierte */
         if (bn->mainNoise.valid[idx]) {
             double wx = perlin_wrap(mx * mainFreq);
             double wy = perlin_wrap(my * mainFreq);
@@ -366,7 +391,7 @@ HOST_DEVICE static inline double blended_noise_compute(const BlendedNoiseData *b
     int skipMin = (t >= 1.0);
     int skipMax = (t <= 0.0);
 
-    /* Phase 2: minLimitNoise and maxLimitNoise (16 octaves each) */
+    /* Fase 2: límite mínimo y límite máximo (16 octavas cada uno) */
     double minVal = 0.0;
     double maxVal = 0.0;
     double limitFreq = 1.0;
